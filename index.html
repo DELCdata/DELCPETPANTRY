@@ -2,6 +2,36 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
+<script id="delc-guard">/* DELC input guard (2026-11-27) — same block in every delcAPP.
+ 1) Windows: a click on a window's dark background only counts when the press started there too. Dragging to highlight
+    words in a box and letting go outside the window no longer closes it.
+ 2) Date & time boxes: browsers report a change as soon as one part (like the hour) is typed, and apps that redraw on a
+    change threw the cursor out before the minutes. Typed changes now wait until you leave the box or press Enter.
+    Picking from the calendar pop-up is not held. */
+(function(){
+  var down=null;
+  window.addEventListener('mousedown',function(e){down=e.target;},true);
+  window.addEventListener('click',function(e){
+    var s=down,t=e.target;down=null;
+    if(!s||s===t||!t||!t.contains||!t.contains(s))return;
+    var inBox=s.closest&&s.closest('input,textarea,select,[contenteditable]');
+    var sel='';try{sel=String(window.getSelection()||'');}catch(x){}
+    if(inBox||sel){e.stopImmediatePropagation();e.preventDefault();}
+  },true);
+  if(window.DELC_NO_DATE_HOLD)return;
+  function dt(t){return !!(t&&t.tagName==='INPUT'&&/^(date|time|datetime-local|month|week)$/.test(t.type));}
+  function flush(t){t.__dh=0;if(!t.__dp)return;t.__dp=0;
+    ['input','change'].forEach(function(n){var ev=new Event(n,{bubbles:true});ev.__delcReplay=1;t.dispatchEvent(ev);});}
+  window.addEventListener('keydown',function(e){var t=e.target;if(!dt(t))return;
+    if(e.key==='Enter'){flush(t);return;}
+    if(e.key&&(e.key.length===1||/^(Backspace|Delete|ArrowUp|ArrowDown)$/.test(e.key)))t.__dh=1;},true);
+  function hold(e){var t=e.target;if(dt(t)&&t.__dh&&!e.__delcReplay){e.stopImmediatePropagation();t.__dp=1;}}
+  window.addEventListener('input',hold,true);
+  window.addEventListener('change',hold,true);
+  window.addEventListener('focusout',function(e){if(dt(e.target))flush(e.target);},true);
+})();
+</script>
+
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>delcPETPANTRY</title>
 <script src="https://delcdata.github.io/DELCAppsHub/delc-kit.js?v=4"></script>
@@ -366,7 +396,7 @@ function productToRow(p){return{id:p.id,upc:p.upc,name:p.name,brand:p.brand,size
 function rowToInventory(r){return{id:r.id,productId:r.product_id,qty:r.qty,lastCountedAt:r.last_counted_at||null};}
 function rowToClient(r,pets,resources){return{id:r.id,firstName:r.first_name,lastName:r.last_name,phone:r.phone||'',email:r.email||'',address:r.address||'',notes:r.notes||'',pets:pets||[],resources:resources||[]};}
 function rowToPet(r){return{id:r.id,clientId:r.client_id,name:r.name,animalType:r.animal_type||'Cat',breed:r.breed||'',age:r.age||'',specialNotes:r.special_notes||'',foodPref:r.food_pref||''};}
-function rowToResource(r){return{id:r.id,clientId:r.client_id,type:r.type||'Food',date:r.date||'',phone:r.phone||'',notes:r.notes||'',offered:r.offered||'',status:r.status||null};}
+function rowToResource(r){return{id:r.id,clientId:r.client_id,type:r.type||'Food',date:(r.date||'').slice(0,10),phone:r.phone||'',notes:r.notes||'',offered:r.offered||'',status:r.status||null};}
 function rowToBatch(r,items){return{id:r.id,date:r.date,donor:r.donor||'',status:r.status,notes:r.notes||'',items:items||[]};}
 function rowToBatchItem(r){return{productId:r.product_id,qty:r.qty,notes:r.notes||''};}
 function rowToDistribution(r,items){return{id:r.id,clientId:r.client_id,date:r.date,notes:r.notes||'',items:items||[]};}
@@ -408,7 +438,7 @@ const LS={
 
 // ── UTILITIES ─────────────────────────────────────────────────────────────────
 const uid=()=>Math.random().toString(36).slice(2,10);
-const today=()=>new Date().toISOString().slice(0,10);
+const today=()=>{const d=new Date();return new Date(d.getTime()-d.getTimezoneOffset()*6e4).toISOString().slice(0,10);}; /* local date — was UTC, which turned into tomorrow after 7 PM */
 const fmtDate=d=>d?new Date(d+'T00:00:00').toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}):'—';
 const fmtDatetime=d=>d?new Date(d).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
 
@@ -518,7 +548,7 @@ function Dashboard({products,inventory,batches,distributions,adjustments,clients
 
   // People helped by time period
   const now=new Date();
-  const daysAgo=(n)=>{const d=new Date(now);d.setDate(d.getDate()-n);return d.toISOString().slice(0,10);};
+  const daysAgo=(n)=>{const d=new Date(now);d.setDate(d.getDate()-n);return new Date(d.getTime()-d.getTimezoneOffset()*6e4).toISOString().slice(0,10);};
   const ytdStart=`${now.getFullYear()}-01-01`;
   const helpedIn=(from)=>new Set(distributions.filter(d=>d.date>=from).map(d=>d.clientId)).size;
   const helped7=helpedIn(daysAgo(7));
