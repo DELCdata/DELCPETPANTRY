@@ -829,6 +829,10 @@ function ScanCount({products,setProducts,inventory,setInventory}){
   const [confirmFinalize,setConfirmFinalize]=useState(false);
   const [confirmCancel,setConfirmCancel]=useState(false);
   const [search,setSearch]=useState('');
+  const [review,setReview]=useState(false);
+  const [showZero,setShowZero]=useState(false);
+  const [drafts,setDrafts]=useState({});
+  const [pick,setPick]=useState(null);
   const upcRef=useRef(null);
   const qtyRef=useRef(null);
 
@@ -888,6 +892,18 @@ function ScanCount({products,setProducts,inventory,setInventory}){
 
   async function handleUpcSubmit(){
     const code=upcInput.trim();if(!code||!session)return;
+    setPick(null);
+    // typed a name instead of a barcode: search by name / brand
+    if(!/^\d{4,}$/.test(code)){
+      const ql=code.toLowerCase();
+      const m=products.filter(p=>((p.name||'')+' '+(p.brand||'')).toLowerCase().includes(ql));
+      setUpcInput('');
+      if(m.length===1){useProduct(m[0]);return;}
+      if(m.length>1){setPick({q:code,items:m.slice(0,10)});return;}
+      setPendingPrefill({upc:'',name:code,brand:'',size:'',image:'',animalType:'Cat',category:'Dry Food',notes:'',_source:null,_typed:true});
+      setShowProductModal(true);
+      return;
+    }
     const prod=products.find(p=>p.upc===code);
     if(!prod){
       setLooking(true);const result=await lookupUPC(code);setLooking(false);
@@ -896,6 +912,11 @@ function ScanCount({products,setProducts,inventory,setInventory}){
       return;
     }
     setUpcInput('');
+    useProduct(prod);
+  }
+
+  function useProduct(prod){
+    setPick(null);
     if(mode==='each'){
       registerScan(prod.id,1,'each');
       setFlash({ok:true,msg:`+1 · ${prod.name}`});
@@ -921,14 +942,28 @@ function ScanCount({products,setProducts,inventory,setInventory}){
     setProducts(prev=>[...prev,np]);
     setInventory(prev=>[...prev,{id:uid(),productId:np.id,qty:0}]);
     setShowProductModal(false);setPendingPrefill(null);
-    if(mode==='each'){
-      registerScan(np.id,1,'each');
-      setFlash({ok:true,msg:`+1 · ${np.name} (new product)`});
-      setTimeout(()=>upcRef.current?.focus(),50);
-    }else{
-      setPendingQty(np);setQtyInput('1');
-      setTimeout(()=>{qtyRef.current?.focus();qtyRef.current?.select();},50);
-    }
+    // always ask how many were counted of a brand-new product
+    setPendingQty(np);setQtyInput('1');
+    setTimeout(()=>{qtyRef.current?.focus();qtyRef.current?.select();},50);
+  }
+
+  // ── review step (2026-12-06) ──
+  const missing=useMemo(()=>products.filter(p=>tally[p.id]==null&&(inv[p.id]||0)>0).sort((a,b)=>(a.name||'').localeCompare(b.name||'')),[products,tally,inv]);
+  const zeros=useMemo(()=>products.filter(p=>tally[p.id]==null&&(inv[p.id]||0)<=0).sort((a,b)=>(a.name||'').localeCompare(b.name||'')),[products,tally,inv]);
+  const byVariance=[...touched].sort((a,b)=>Math.abs(b.delta)-Math.abs(a.delta)||(a.product?.name||'').localeCompare(b.product?.name||''));
+  const offCount=touched.filter(t=>t.delta!==0).length+missing.length;
+  const netUnits=touched.reduce((a,t)=>a+t.delta,0)-missing.reduce((a,p)=>a+(inv[p.id]||0),0);
+  const sg=v=>(v>0?'+':'')+v;
+  function draftVal(id){const n=parseInt(drafts[id]);return isNaN(n)||n<0?null:n;}
+  function reviewSave(id){const n=draftVal(id);if(n==null){say('Enter how many you found (0 or more).');return;}registerScan(id,n,'review');setDrafts(d=>{const x={...d};delete x[id];return x;});}
+  async function reviewFix(id){
+    const n=draftVal('fix-'+id);if(n==null){say('Enter the corrected count (0 or more).');return;}
+    const old=scans.filter(x=>x.productId===id);
+    setScans(prev=>prev.filter(x=>x.productId!==id));
+    const{error}=await sb.from('pet_stock_count_scans').delete().eq('session_id',session.id).eq('product_id',id);
+    if(error){setScans(prev=>[...old,...prev]);say('Could not change the count: '+error.message);return;}
+    setDrafts(d=>{const x={...d};delete x['fix-'+id];return x;});
+    registerScan(id,n,'review');
   }
 
   async function undoLastScan(){
@@ -939,16 +974,19 @@ function ScanCount({products,setProducts,inventory,setInventory}){
     if(error){console.error(error);setScans(prev=>[last,...prev]);say('Could not undo: '+error.message);}
   }
 
-  async function finalizeCount(){
-    if(touched.length===0){say('No items scanned yet.');return;}
+  async function finalizeCount(zeroMissing){
+    if(touched.length===0&&!(zeroMissing&&missing.length)){say('Nothing has been counted yet.');return;}
     const nowIso=new Date().toISOString();
     const updates={};touched.forEach(t=>{updates[t.productId]=t.counted;});
+    const zeroRows=zeroMissing?missing.map(p=>({productId:p.id,delta:-(inv[p.id]||0)})):[];
+    zeroRows.forEach(z=>{updates[z.productId]=0;});
     setInventory(prev=>prev.map(i=>updates[i.productId]!==undefined?{...i,qty:updates[i.productId],lastCountedAt:nowIso}:i));
-    const adjRows=touched.filter(t=>t.delta!==0).map(t=>({id:uid(),product_id:t.productId,date:today(),qty:t.delta,reason:'Physical Count',notes:'Stock count reconciliation (scan mode)',adj_by:countedBy||'Scan Count',created_at:nowIso}));
+    const adjRows=touched.filter(t=>t.delta!==0).map(t=>({id:uid(),product_id:t.productId,date:today(),qty:t.delta,reason:'Physical Count',notes:'Stock count reconciliation (scan mode)',adj_by:countedBy||'Scan Count',created_at:nowIso}))
+      .concat(zeroRows.filter(z=>z.delta!==0).map(z=>({id:uid(),product_id:z.productId,date:today(),qty:z.delta,reason:'Physical Count',notes:'Not found in count — set to 0',adj_by:countedBy||'Scan Count',created_at:nowIso})));
     if(adjRows.length>0)await sb.from('pet_adjustments').insert(adjRows);
     await sb.from('pet_stock_count_sessions').update({status:'finalized',finalized_at:nowIso}).eq('id',session.id);
-    setSession(null);setScans([]);setConfirmFinalize(false);
-    say(`Count finalized! ${touched.length} product${touched.length!==1?'s':''} updated. ✅`);
+    setSession(null);setScans([]);setConfirmFinalize(false);setReview(false);setShowZero(false);setDrafts({});
+    say(`Count closed out! ${touched.length+zeroRows.length} product${touched.length+zeroRows.length!==1?'s':''} updated. ✅`);
   }
 
   if(loadingSession){
@@ -969,6 +1007,55 @@ function ScanCount({products,setProducts,inventory,setInventory}){
     );
   }
 
+  const reviewModals=(<>
+      <Modal show={confirmFinalize} onClose={()=>setConfirmFinalize(false)} title="Close out this count?" footer={<><button className="btn btn-outline" onClick={()=>setConfirmFinalize(false)}>Cancel</button>{missing.length>0&&<button className="btn btn-danger" onClick={()=>finalizeCount(true)}>Set {missing.length} to 0 &amp; close out</button>}<button className="btn btn-success" onClick={()=>finalizeCount(false)}>{missing.length>0?'Leave them & close out':'✅ Close out count'}</button></>}>
+        {missing.length>0
+          ?<div><p style={{fontSize:14,marginBottom:8}}><strong>{missing.length}</strong> product{missing.length!==1?'s':''} still show stock but {missing.length!==1?'were':'was'} not scanned.</p><p className="text-sm text-muted">Set them to 0 if they really aren't on the shelf, or leave them as they are (they'll show on the Not Counted report).</p></div>
+          :<p style={{fontSize:14}}>{touched.length} product{touched.length!==1?'s':''} will be set to what you counted, and an adjustment is logged for each change.</p>}
+      </Modal></>);
+
+  if(review){
+    const tile=(n,l,c)=>(<div className="card" style={{flex:1,minWidth:120,textAlign:'center',padding:12,margin:0}}><div style={{fontSize:26,fontWeight:800,color:c}}>{n}</div><div className="text-xs" style={{color:'#4a5568'}}>{l}</div></div>);
+    const dcol=d=>d===0?'var(--green)':d<0?'var(--red)':'#b45309';
+    return(
+      <div className="page">
+        <div className="section-header mb-4">
+          <div><div className="section-title">Step 2 · Review before closing out</div><div className="text-sm text-muted mt-2">Nothing has been changed in inventory yet. Fix anything here, then close out.</div></div>
+          <div style={{display:'flex',gap:8}}>
+            <button className="btn btn-outline" onClick={()=>setReview(false)}>◀ Back to scanning</button>
+            <button className="btn btn-success btn-lg" onClick={()=>setConfirmFinalize(true)}>✅ Close out count</button>
+          </div>
+        </div>
+        <div style={{display:'flex',gap:8,flexWrap:'wrap',marginBottom:14}}>{tile(missing.length,'Not scanned',missing.length?'var(--red)':'var(--green)')}{tile(offCount,'Items with a variance','#b45309')}{tile(sg(netUnits),'Net units','var(--navy)')}</div>
+
+        <div className="card mb-4">
+          <div className="card-header"><span className="card-title">Not scanned — the system says you have these</span></div>
+          {missing.length===0
+            ?<div className="alert alert-success" style={{marginBottom:0}}>Everything with stock was counted.</div>
+            :<div className="table-wrap"><table><thead><tr><th>Product</th><th>Animal</th><th>System</th><th>How many did you find?</th></tr></thead><tbody>
+              {missing.map(p=>(<tr key={p.id}><td><div className="font-bold text-sm">{p.name}</div><div className="text-xs text-muted">{p.brand}{p.size?' · '+p.size:''}</div></td><td>{animalBadge(p.animalType)}</td><td className="font-bold">{inv[p.id]||0}</td>
+                <td><div style={{display:'flex',gap:4,flexWrap:'nowrap'}}><input type="number" min={0} className="form-control" style={{width:84}} placeholder="Found" value={drafts[p.id]||''} onChange={e=>setDrafts(d=>({...d,[p.id]:e.target.value}))} onKeyDown={e=>e.key==='Enter'&&reviewSave(p.id)}/><button className="btn btn-sm btn-primary" onClick={()=>reviewSave(p.id)}>Save</button><button className="btn btn-sm btn-outline" style={{color:'var(--red)'}} onClick={()=>registerScan(p.id,0,'review')}>None (0)</button></div></td></tr>))}
+            </tbody></table></div>}
+          {zeros.length>0&&<button className="btn btn-sm btn-outline mt-3" onClick={()=>setShowZero(v=>!v)}>{showZero?'Hide':'Show'} {zeros.length} product{zeros.length!==1?'s':''} the system says are at 0</button>}
+          {showZero&&zeros.length>0&&<div className="table-wrap mt-3"><table><thead><tr><th>Product</th><th>Animal</th><th>System</th><th>Found some?</th></tr></thead><tbody>
+            {zeros.map(p=>(<tr key={p.id} style={{background:'#f6f8fb'}}><td><div className="text-sm">{p.name}</div><div className="text-xs text-muted">{p.brand}</div></td><td>{animalBadge(p.animalType)}</td><td>0</td>
+              <td><div style={{display:'flex',gap:4}}><input type="number" min={0} className="form-control" style={{width:84}} placeholder="Found?" value={drafts[p.id]||''} onChange={e=>setDrafts(d=>({...d,[p.id]:e.target.value}))} onKeyDown={e=>e.key==='Enter'&&reviewSave(p.id)}/><button className="btn btn-sm btn-primary" onClick={()=>reviewSave(p.id)}>Add</button></div></td></tr>))}
+          </tbody></table></div>}
+        </div>
+
+        <div className="card">
+          <div className="card-header"><span className="card-title">Counted vs. system (biggest differences first)</span></div>
+          {byVariance.length===0?<div className="text-sm text-muted">Nothing scanned yet.</div>
+          :<div className="table-wrap"><table><thead><tr><th>Product</th><th>System</th><th>Counted</th><th>Δ</th><th>Recount</th></tr></thead><tbody>
+            {byVariance.map(t=>(<tr key={t.productId}><td><div className="font-bold text-sm">{t.product?.name||'Unknown'}</div><div className="text-xs text-muted">{t.product?.brand}</div></td><td className="text-sm">{t.system}</td><td className="font-bold">{t.counted}</td><td style={{fontWeight:800,color:dcol(t.delta)}}>{t.delta===0?'OK':sg(t.delta)}</td>
+              <td><div style={{display:'flex',gap:4}}><input type="number" min={0} className="form-control" style={{width:74}} placeholder="Fix" value={drafts['fix-'+t.productId]||''} onChange={e=>setDrafts(d=>({...d,['fix-'+t.productId]:e.target.value}))} onKeyDown={e=>e.key==='Enter'&&reviewFix(t.productId)}/><button className="btn btn-sm btn-outline" onClick={()=>reviewFix(t.productId)}>Set</button></div></td></tr>))}
+          </tbody></table></div>}
+        </div>
+        {reviewModals}
+      </div>
+    );
+  }
+
   return(
     <div className="page">
       <div className="section-header mb-4">
@@ -976,7 +1063,7 @@ function ScanCount({products,setProducts,inventory,setInventory}){
         <div style={{display:'flex',gap:8}}>
           <button className="btn btn-outline" onClick={()=>refreshScans(session.id)}>🔄 Refresh</button>
           <button className="btn btn-outline" onClick={()=>setConfirmCancel(true)}>Cancel Count</button>
-          <button className="btn btn-success btn-lg" onClick={()=>setConfirmFinalize(true)} disabled={touched.length===0}>✅ Finalize Count</button>
+          <button className="btn btn-success btn-lg" onClick={()=>{setReview(true);setPick(null);setPendingQty(null);window.scrollTo(0,0);}}>Done scanning — Review ▶</button>
         </div>
       </div>
 
@@ -987,8 +1074,13 @@ function ScanCount({products,setProducts,inventory,setInventory}){
         </div>
         <div className="text-xs text-muted mb-3">{mode==='each'?'Each scan adds 1 unit. Re-scan the same barcode to keep counting more of that item.':'Scan a barcode, then type the quantity for that item and press Enter.'}</div>
         {!pendingQty
-          ?<div className="upc-bar"><span style={{color:'var(--gold)',fontWeight:700,fontSize:15}}>📡 Scan</span><span className="cam-wrap"><input ref={upcRef} className="upc-input" placeholder="Scan or type UPC barcode, then Enter…" value={upcInput} onChange={e=>setUpcInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleUpcSubmit()} autoFocus/><button type="button" className="cam-btn" aria-label="Scan with camera" title="Scan with camera" onClick={e=>DelcScan.near(e.currentTarget,{multi:mode==='each',title:"Stock count"})}>📷</button></span><button className="btn btn-gold" onClick={handleUpcSubmit} disabled={looking}>{looking?'Looking…':'Add'}</button></div>
+          ?<div className="upc-bar"><span style={{color:'var(--gold)',fontWeight:700,fontSize:15}}>📡 Scan</span><span className="cam-wrap"><input ref={upcRef} className="upc-input" placeholder="Scan a barcode or type a name, then Enter…" value={upcInput} onChange={e=>setUpcInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&handleUpcSubmit()} autoFocus/><button type="button" className="cam-btn" aria-label="Scan with camera" title="Scan with camera" onClick={e=>DelcScan.near(e.currentTarget,{multi:mode==='each',title:"Stock count"})}>📷</button></span><button className="btn btn-gold" onClick={handleUpcSubmit} disabled={looking}>{looking?'Looking…':'Add'}</button></div>
           :<div className="upc-bar" style={{background:'var(--navy)'}}><span style={{color:'var(--gold)',fontWeight:700,fontSize:15}}>🔢 Qty for {pendingQty.name}</span><input ref={qtyRef} type="number" min={1} className="upc-input" style={{maxWidth:140}} value={qtyInput} onChange={e=>setQtyInput(e.target.value)} onKeyDown={e=>e.key==='Enter'&&submitQty()}/><button className="btn btn-gold" onClick={submitQty}>Add</button><button className="btn btn-outline" onClick={()=>{setPendingQty(null);setQtyInput('');upcRef.current?.focus();}}>Cancel</button></div>}
+        {pick&&<div className="mt-3" style={{border:'1px solid #2F80ED',borderRadius:10,padding:10}}>
+          <div className="text-sm text-muted mb-2">Which one did you mean by “{pick.q}”?</div>
+          {pick.items.map(p=><button key={p.id} className="btn btn-outline" style={{width:'100%',justifyContent:'flex-start',textAlign:'left',marginBottom:4}} onClick={()=>useProduct(p)}>{p.name}{p.brand?<span className="text-xs text-muted">&nbsp;· {p.brand}</span>:null}{p.size?<span className="text-xs text-muted">&nbsp;· {p.size}</span>:null}</button>)}
+          <div style={{display:'flex',gap:6,marginTop:4}}><button className="btn btn-sm btn-outline" onClick={()=>{setPendingPrefill({upc:'',name:pick.q,brand:'',size:'',image:'',animalType:'Cat',category:'Dry Food',notes:'',_source:null,_typed:true});setShowProductModal(true);setPick(null);}}>Not listed — add new product</button><button className="btn btn-sm btn-outline" onClick={()=>setPick(null)}>Cancel</button></div>
+        </div>}
         {flash&&<div className="alert alert-success mt-3" style={{marginBottom:0}}>✅ {flash.msg}</div>}
       </div>
 
@@ -1007,11 +1099,11 @@ function ScanCount({products,setProducts,inventory,setInventory}){
           <tbody>{filteredTouched.map(t=>(<tr key={t.productId}><td><div className="font-bold text-sm">{t.product?.name||'Unknown'}</div><div className="text-xs text-muted">{t.product?.brand}</div></td><td className="text-sm text-muted">{t.product?.upc||'—'}</td><td className="text-sm text-muted">{t.system}</td><td className="font-bold" style={{fontSize:16}}>{t.counted}</td><td style={{fontWeight:700,color:t.delta>0?'var(--green)':t.delta<0?'var(--red)':'var(--gray-400)'}}>{t.delta>0?'+':''}{t.delta}</td></tr>))}</tbody>
         </table></div>}
 
-      <Modal show={showProductModal} onClose={()=>{setShowProductModal(false);setPendingPrefill(null);setTimeout(()=>upcRef.current?.focus(),50);}} title={pendingPrefill?._source?`Product Found — ${pendingPrefill._source}`:'New Product — Enter Details'} wide>
-        <div className={`alert ${pendingPrefill?._source?'alert-success':'alert-info'} mb-3`}>{pendingPrefill?._source?`✅ Product info found via ${pendingPrefill._source}. Please confirm the details below, set the animal type and category, then save.`:'UPC not found in any database. Please fill in the product details manually and click Save.'}</div>
+      <Modal show={showProductModal} onClose={()=>{setShowProductModal(false);setPendingPrefill(null);setTimeout(()=>upcRef.current?.focus(),50);}} title="New product — not in delcPETPANTRY yet" wide>
+        <div className="alert alert-info mb-3">{pendingPrefill?._typed?`Nothing matches “${pendingPrefill?.name||''}”. Add it here so it gets counted — you'll enter the quantity next.`:pendingPrefill?._source?`Barcode ${pendingPrefill?.upc} has never been received or counted here. We found details via ${pendingPrefill._source} — check them, set the animal type and category, then save. You'll enter the quantity next.`:`Barcode ${pendingPrefill?.upc||''} has never been received or counted here. Enter the product so it gets counted — you'll enter the quantity next.`}</div>
         <ProductForm product={pendingPrefill} onSave={saveNewProduct} onCancel={()=>{setShowProductModal(false);setPendingPrefill(null);setTimeout(()=>upcRef.current?.focus(),50);}}/>
       </Modal>
-      <ConfirmModal show={confirmFinalize} message={`Finalize this count? ${touched.length} product${touched.length!==1?'s':''} will be updated and adjustments logged for each change.`} onConfirm={finalizeCount} onCancel={()=>setConfirmFinalize(false)}/>
+      {reviewModals}
       <ConfirmModal show={confirmCancel} message="Cancel this count? All scans in this session will be discarded and inventory will not be changed." onConfirm={cancelSession} onCancel={()=>setConfirmCancel(false)}/>
     </div>
   );
